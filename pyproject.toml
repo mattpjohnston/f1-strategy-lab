@@ -53,6 +53,11 @@ select = [
 [tool.ty.environment]
 extra-paths = ["src"]
 
+[tool.ty.src]
+# 2026-12-21: scripts/build_f1_assets_glb.py runs inside Blender's embedded
+# Python where bpy, bmesh, and mathutils are built-in modules unavailable in .venv.
+exclude = ["scripts/build_f1_assets_glb.py"]
+
 [tool.ty.terminal]
 error-on-warning = true
 

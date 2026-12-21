@@ -6,6 +6,8 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from f1strat.core.types import LapRecord, PitStopRecord, RaceData, RaceSpec
 from f1strat.eval.export import (
     BUNDLE_SCHEMA_VERSION,
@@ -17,6 +19,7 @@ from f1strat.eval.export import (
     export_case_study_bundle,
 )
 from f1strat.models.pace_bayes import PriorParams
+from scripts.export_unit1_telemetry import build_unit1_payload
 
 
 def _dummy_priors() -> PriorParams:
@@ -221,13 +224,82 @@ def test_export_case_study_bundle_validates_and_roundtrips_json() -> None:
     assert BenchmarkManifestBundle.model_validate_json(manifest.model_dump_json()) == manifest
 
 
+UNIT1_BUNDLE_PATH = (
+    Path(__file__).resolve().parents[1] / "web" / "public" / "bundles" / "unit1_signals_noise.json"
+)
+
+
+def test_build_unit1_payload_contract_on_synthetic_race() -> None:
+    """Unit 1 telemetry exporter produces valid fuel corrections and lap flags."""
+    spec = RaceSpec(
+        session_key=10014,
+        year=2025,
+        circuit="Sakhir",
+        date="2025-04-13",
+        split="holdout_2025",
+    )
+    drivers_meta = [
+        (81, "PIA", "McLaren"),
+        (4, "NOR", "McLaren"),
+        (63, "RUS", "Mercedes"),
+        (16, "LEC", "Ferrari"),
+    ]
+    laps: list[LapRecord] = []
+    for pos, (dn, code, team) in enumerate(drivers_meta, start=1):
+        for lap in range(1, 5):
+            start_ts = lap * 95.0
+            dur = 94.0 + pos * 0.2 + (8.0 if lap == 2 else 0.0)
+            laps.append(
+                LapRecord(
+                    session_key=spec.session_key,
+                    year=spec.year,
+                    circuit=spec.circuit,
+                    driver_number=dn,
+                    driver_code=code,
+                    team_name=team,
+                    lap_number=lap,
+                    start_ts=start_ts,
+                    finish_ts=start_ts + dur,
+                    lap_duration=dur,
+                    stint_number=1 if lap < 3 else 2,
+                    compound="MEDIUM" if lap < 3 else "HARD",
+                    stint_lap=lap if lap < 3 else lap - 2,
+                    tyre_age=(lap - 1) if lap < 3 else (lap - 3),
+                    is_pit_in=lap == 2,
+                    is_pit_out=lap == 3,
+                    is_neutralized=lap == 2,
+                    is_clean=lap == 4,
+                    gap_ahead_start=0.0 if pos == 1 else 1.5,
+                    gap_ahead_finish=0.0 if pos == 1 else 1.4,
+                    track_temp=32.0,
+                    air_temp=24.0,
+                    rainfall=0,
+                    race_position_finish=pos,
+                )
+            )
+    race = RaceData(spec=spec, total_laps=4, laps=laps, pits=[])
+    payload = build_unit1_payload(race)
+    assert payload["total_laps"] == 4
+    assert payload["fuel_effect_s_per_lap"] == 0.06
+    drivers = payload["drivers"]
+    assert isinstance(drivers, list)
+    assert [d["driver_code"] for d in drivers] == ["PIA", "NOR", "RUS", "LEC"]
+    pia_laps = drivers[0]["laps"]
+    assert len(pia_laps) == 4
+    assert pia_laps[0]["is_lap1"] is True
+    assert any(lap["is_sc_lap"] for lap in pia_laps)
+    assert any(lap["is_pit_lap"] for lap in pia_laps)
+    assert pia_laps[0]["fuel_correction_s"] < pia_laps[-1]["fuel_correction_s"]
+    assert pia_laps[-1]["fuel_correction_s"] == 0.0
+
+
+@pytest.mark.skipif(
+    not UNIT1_BUNDLE_PATH.exists(),
+    reason="2026-12-21: Generated Unit 1 bundle under gitignored web/public/bundles/ is not in CI",
+)
 def test_unit1_signals_noise_bundle_contract() -> None:
     """Exported Unit 1 telemetry bundle contains real 57-lap Bahrain stats across 4 drivers."""
-    repo_root = Path(__file__).resolve().parents[1]
-    bundle_path = repo_root / "web" / "public" / "bundles" / "unit1_signals_noise.json"
-    assert bundle_path.exists(), f"Missing Unit 1 bundle at {bundle_path}"
-
-    payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+    payload = json.loads(UNIT1_BUNDLE_PATH.read_text(encoding="utf-8"))
     assert payload["total_laps"] == 57
     assert payload["fuel_effect_s_per_lap"] == 0.06
     drivers = payload["drivers"]
